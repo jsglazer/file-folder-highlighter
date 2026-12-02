@@ -1,4 +1,4 @@
-import { App, PluginSettingTab, Setting } from 'obsidian';
+import { App, PluginSettingTab, Setting, debounce } from 'obsidian';
 import FileFolderHighlighterPlugin from './main';
 import {
 	ColorCombo,
@@ -7,8 +7,9 @@ import {
 	ConditionalRule,
 	FolderHighlightRule,
 	ThemedColors,
-	stripExtension,
+	removeById,
 } from './settings';
+import { RegexBudget, collectRegexMatches, compileRegex, hasNestedQuantifier } from './engine';
 
 function genId(): string {
 	if (typeof window.crypto?.randomUUID === 'function') {
@@ -331,7 +332,7 @@ export class FileFolderHighlighterSettingTab extends PluginSettingTab {
 			return;
 		}
 
-		this.plugin.settings.colorCombos.forEach((combo: ColorCombo, i: number) => {
+		this.plugin.settings.colorCombos.forEach((combo: ColorCombo) => {
 			const row = container.createDiv('hh-row');
 
 			// Created detached and appended later so listeners below can close over
@@ -400,7 +401,9 @@ export class FileFolderHighlighterSettingTab extends PluginSettingTab {
 			row.appendChild(previewDark);
 
 			this.addDeleteButton(row, 'Delete combination', async () => {
-				this.plugin.settings.colorCombos.splice(i, 1);
+				// By id, not render-time index: a double-click must not delete the
+				// next combo (and strip its assignments).
+				if (!removeById(this.plugin.settings.colorCombos, combo.id)) return;
 				this.plugin.settings.fileColors = this.plugin.settings.fileColors.filter(
 					(e) => e.comboId !== combo.id,
 				);
@@ -424,7 +427,7 @@ export class FileFolderHighlighterSettingTab extends PluginSettingTab {
 			return;
 		}
 
-		this.plugin.settings.regexRules.forEach((rule: RegexRule, i: number) => {
+		this.plugin.settings.regexRules.forEach((rule: RegexRule) => {
 			const group = container.createDiv('hh-rule-group');
 			const row = group.createDiv('hh-row');
 
@@ -442,6 +445,8 @@ export class FileFolderHighlighterSettingTab extends PluginSettingTab {
 			const examplesEl = group.createDiv('hh-examples');
 			const refreshExamples = () => this.renderRegexExamples(examplesEl, rule);
 			refreshExamples();
+			// Each preview re-scans the whole vault; while typing, wait for a pause.
+			const refreshExamplesSoon = debounce(refreshExamples, 300, true);
 
 			const patternInput = row.createEl('input', {
 				cls: 'hh-input hh-pattern-input',
@@ -454,7 +459,7 @@ export class FileFolderHighlighterSettingTab extends PluginSettingTab {
 				rule.pattern = patternInput.value;
 				this.applyPatternValidation(patternInput, rule.pattern);
 				this.plugin.scheduleSaveAndUpdate();
-				refreshExamples();
+				refreshExamplesSoon();
 			});
 
 			const select = row.createEl('select', { cls: 'hh-select' });
@@ -527,12 +532,12 @@ export class FileFolderHighlighterSettingTab extends PluginSettingTab {
 			this.addTabToggle(row, rule);
 			const shadeTreeWrap = this.addShadeTreeToggle(row, rule);
 			const updateShadeTreeVisibility = () => {
-				shadeTreeWrap.style.display = rule.appliesTo === 'files' ? 'none' : '';
+				shadeTreeWrap.toggleClass('hh-hidden', rule.appliesTo === 'files');
 			};
 			updateShadeTreeVisibility();
 
 			this.addDeleteButton(row, 'Delete rule', async () => {
-				this.plugin.settings.regexRules.splice(i, 1);
+				if (!removeById(this.plugin.settings.regexRules, rule.id)) return;
 				await this.plugin.saveSettings();
 				this.renderRules(container);
 				this.plugin.updateStyles();
@@ -545,27 +550,25 @@ export class FileFolderHighlighterSettingTab extends PluginSettingTab {
 		container.empty();
 		if (!rule.pattern) return;
 
-		let regex: RegExp;
-		try {
-			regex = new RegExp(rule.pattern);
-		} catch {
+		const regex = compileRegex(rule.pattern);
+		if (!regex) return;
+
+		// Same matcher (and time budget) as the live highlighting, so the preview
+		// can't drift from what is actually styled.
+		const files = this.app.vault
+			.getFiles()
+			.map((f) => ({ path: f.path, basename: f.basename, parent: f.parent?.path ?? '' }));
+		const folders = this.plugin.getAllFolders().map((f) => ({ path: f.path, name: f.name }));
+		const budget = new RegexBudget(() => performance.now(), 500);
+		const m = collectRegexMatches(rule, regex, files, folders, budget);
+		if (m.aborted) {
+			container.createEl('p', {
+				text: 'Pattern is too slow to evaluate; it will be skipped.',
+				cls: 'setting-item-description hh-empty',
+			});
 			return;
 		}
-
-		const candidates: string[] = [];
-		const byPath = rule.matchTarget === 'path';
-		if (rule.appliesTo !== 'folders') {
-			for (const file of this.app.vault.getFiles()) {
-				const target = byPath ? stripExtension(file.path) : file.basename;
-				if (regex.test(target)) candidates.push(file.path);
-			}
-		}
-		if (rule.appliesTo !== 'files') {
-			for (const folder of this.plugin.getAllFolders()) {
-				const target = byPath ? folder.path : folder.name;
-				if (regex.test(target)) candidates.push(folder.path + '/');
-			}
-		}
+		const candidates = [...m.files.map((f) => f.path), ...m.folders.map((f) => f.path + '/')];
 		if (candidates.length === 0) return;
 
 		const sample = pickRandom(candidates, 3);
@@ -588,7 +591,7 @@ export class FileFolderHighlighterSettingTab extends PluginSettingTab {
 			return;
 		}
 
-		this.plugin.settings.yamlRules.forEach((rule: YamlRule, i: number) => {
+		this.plugin.settings.yamlRules.forEach((rule: YamlRule) => {
 			const row = container.createDiv('hh-row');
 
 			const nameInput = row.createEl('input', {
@@ -655,7 +658,7 @@ export class FileFolderHighlighterSettingTab extends PluginSettingTab {
 			);
 
 			this.addDeleteButton(row, 'Delete rule', async () => {
-				this.plugin.settings.yamlRules.splice(i, 1);
+				if (!removeById(this.plugin.settings.yamlRules, rule.id)) return;
 				await this.plugin.saveSettings();
 				this.renderYamlRules(container);
 				this.plugin.updateStyles();
@@ -676,7 +679,7 @@ export class FileFolderHighlighterSettingTab extends PluginSettingTab {
 			return;
 		}
 
-		this.plugin.settings.conditionalRules.forEach((rule: ConditionalRule, i: number) => {
+		this.plugin.settings.conditionalRules.forEach((rule: ConditionalRule) => {
 			const group = container.createDiv('hh-cond-group');
 
 			// Row 1: name + delete
@@ -694,7 +697,7 @@ export class FileFolderHighlighterSettingTab extends PluginSettingTab {
 			});
 
 			this.addDeleteButton(row1, 'Delete rule', async () => {
-				this.plugin.settings.conditionalRules.splice(i, 1);
+				if (!removeById(this.plugin.settings.conditionalRules, rule.id)) return;
 				await this.plugin.saveSettings();
 				this.renderConditionalRules(container);
 				this.plugin.updateStyles();
@@ -793,7 +796,7 @@ export class FileFolderHighlighterSettingTab extends PluginSettingTab {
 
 		const folderPaths = this.plugin.getAllFolders().map((f) => f.path);
 
-		this.plugin.settings.folderHighlightRules.forEach((rule: FolderHighlightRule, i: number) => {
+		this.plugin.settings.folderHighlightRules.forEach((rule: FolderHighlightRule) => {
 			const row = container.createDiv('hh-row');
 
 			const listId = `hh-folder-list-${rule.id}`;
@@ -846,7 +849,7 @@ export class FileFolderHighlighterSettingTab extends PluginSettingTab {
 			);
 
 			this.addDeleteButton(row, 'Delete folder rule', async () => {
-				this.plugin.settings.folderHighlightRules.splice(i, 1);
+				if (!removeById(this.plugin.settings.folderHighlightRules, rule.id)) return;
 				await this.plugin.saveSettings();
 				this.renderFolderHighlightRules(container);
 				this.plugin.updateStyles();
@@ -920,7 +923,7 @@ export class FileFolderHighlighterSettingTab extends PluginSettingTab {
 		chk.type = 'checkbox';
 		chk.checked = rule.applyToNav !== false;
 		chk.classList.add('hh-color-toggle');
-		chk.title = 'Apply formatting to the Navigation Panel';
+		chk.title = 'Apply formatting to the navigation panel';
 		chk.addEventListener('change', () => {
 			rule.applyToNav = chk.checked;
 			this.persist();
@@ -991,6 +994,12 @@ export class FileFolderHighlighterSettingTab extends PluginSettingTab {
 				input.title = 'Pattern needs a capture group around the number, e.g. Update(\\d+)';
 				return;
 			}
+		}
+		if (hasNestedQuantifier(pattern)) {
+			input.classList.add('hh-invalid');
+			input.title =
+				'Nested quantifiers like (a+)+ can freeze Obsidian on some names; simplify the pattern.';
+			return;
 		}
 		input.classList.remove('hh-invalid');
 		input.title = '';

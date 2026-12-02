@@ -1,8 +1,8 @@
 {
 	"id": "file-folder-highlighter",
 	"name": "File and Folder Highlighter",
-	"version": "1.3.6",
-	"minAppVersion": "1.1.0",
+	"version": "1.3.7",
+	"minAppVersion": "1.1.7",
 	"description": "Custom colors for files/folders via right-click, YAML frontmatter rules, hierarchy, regex, and conditional highlighting.",
 	"author": "Josh Glazer",
 	"authorUrl": "https://github.com/jsglazer",

@@ -208,3 +208,16 @@
 .hh-btn-delete:hover {
   color: var(--color-red, #e74c3c);
 }
+
+/* Hides a regex rule's Tree toggle when the rule applies to files only */
+.hh-color-wrap.hh-hidden {
+  display: none;
+}
+
+/* Color-combo swatch in the right-click submenu; colors come from custom properties set per item */
+.ffh-menu-swatch {
+  padding: 1px 8px;
+  border-radius: 3px;
+  color: var(--ffh-swatch-font, inherit);
+  background-color: var(--ffh-swatch-bg, transparent);
+}

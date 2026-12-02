@@ -1,5 +1,12 @@
 import { describe, it, expect } from 'vitest';
-import { DEFAULT_SETTINGS, migrateSettings, stripExtension } from '../src/settings';
+import {
+	DEFAULT_SETTINGS,
+	migrateSettings,
+	removeById,
+	removePathsOnDelete,
+	rewritePathsOnRename,
+	stripExtension,
+} from '../src/settings';
 
 describe('DEFAULT_SETTINGS', () => {
 	it('starts with empty rule collections', () => {
@@ -153,5 +160,100 @@ describe('stripExtension', () => {
 
 	it('keeps a leading-dot filename intact', () => {
 		expect(stripExtension('Classes/.hidden')).toBe('Classes/.hidden');
+	});
+});
+
+describe('migrateSettings hardening', () => {
+	it('coerces non-array list keys from a corrupt data.json to empty arrays', () => {
+		const migrated = migrateSettings({
+			colorCombos: {},
+			fileColors: 'oops',
+			regexRules: null,
+			yamlRules: 5,
+			conditionalRules: { a: 1 },
+			folderHighlightRules: true,
+		});
+		for (const key of [
+			'colorCombos',
+			'fileColors',
+			'regexRules',
+			'yamlRules',
+			'conditionalRules',
+			'folderHighlightRules',
+		] as const) {
+			expect(migrated[key]).toEqual([]);
+		}
+	});
+
+	it('drops non-object entries inside list keys', () => {
+		const migrated = migrateSettings({ fileColors: [null, 3, { path: 'a', comboId: 'x' }] });
+		expect(migrated.fileColors).toEqual([{ path: 'a', comboId: 'x' }]);
+	});
+
+	it('treats a non-object root (e.g. an array or string) as no data', () => {
+		expect(migrateSettings([1, 2])).toEqual(DEFAULT_SETTINGS);
+		expect(migrateSettings('x')).toEqual(DEFAULT_SETTINGS);
+	});
+
+	it('never hands back the DEFAULT_SETTINGS array instances', () => {
+		const a = migrateSettings(undefined);
+		a.fileColors.push({ path: 'p', comboId: 'c' });
+		a.colorCombos.push({
+			id: 'c',
+			name: '',
+			fontColorLight: '',
+			bgColorLight: '',
+			fontColorDark: '',
+			bgColorDark: '',
+		});
+		expect(DEFAULT_SETTINGS.fileColors).toEqual([]);
+		expect(DEFAULT_SETTINGS.colorCombos).toEqual([]);
+		expect(migrateSettings(undefined).fileColors).toEqual([]);
+	});
+});
+
+describe('rewritePathsOnRename', () => {
+	it('rewrites the exact path and every descendant, leaving siblings alone', () => {
+		const entries = [{ path: 'A' }, { path: 'A/x.md' }, { path: 'A/B/y.md' }, { path: 'AB/z.md' }];
+		expect(rewritePathsOnRename(entries, 'A', 'Q/A2')).toBe(true);
+		expect(entries.map((e) => e.path)).toEqual(['Q/A2', 'Q/A2/x.md', 'Q/A2/B/y.md', 'AB/z.md']);
+	});
+
+	it('reports no change when nothing matched', () => {
+		const entries = [{ path: 'B' }];
+		expect(rewritePathsOnRename(entries, 'A', 'C')).toBe(false);
+		expect(entries[0].path).toBe('B');
+	});
+
+	it('applies to folder-highlight rules too (regression: renames orphaned folder rules)', () => {
+		const rules = [
+			{
+				id: 'f',
+				path: 'Projects/Work',
+				fontColorLight: '',
+				bgColorLight: '',
+				fontColorDark: '',
+				bgColorDark: '',
+			},
+		];
+		rewritePathsOnRename(rules, 'Projects', 'Archive/Projects');
+		expect(rules[0].path).toBe('Archive/Projects/Work');
+		expect(rules[0].id).toBe('f');
+	});
+});
+
+describe('removePathsOnDelete', () => {
+	it('drops the path and its descendants but not prefix-sharing siblings', () => {
+		const out = removePathsOnDelete([{ path: 'A' }, { path: 'A/x' }, { path: 'AB' }], 'A');
+		expect(out.map((e) => e.path)).toEqual(['AB']);
+	});
+});
+
+describe('removeById', () => {
+	it('removes by id so a second (double-click) call is a no-op, not a neighbour delete', () => {
+		const list = [{ id: 'a' }, { id: 'b' }, { id: 'c' }];
+		expect(removeById(list, 'b')).toBe(true);
+		expect(removeById(list, 'b')).toBe(false);
+		expect(list.map((e) => e.id)).toEqual(['a', 'c']);
 	});
 });

@@ -127,9 +127,19 @@ function migrateThemedColors(entry: Record<string, unknown>): Record<string, unk
 	return out;
 }
 
-export function migrateSettings(raw: unknown): FileFolderHighlighterSettings {
-	const data: Record<string, unknown> = { ...(raw as Record<string, unknown> | null) };
+const isObject = (v: unknown): v is Record<string, unknown> =>
+	typeof v === 'object' && v !== null && !Array.isArray(v);
 
+export function migrateSettings(raw: unknown): FileFolderHighlighterSettings {
+	const data: Record<string, unknown> = isObject(raw) ? { ...raw } : {};
+
+	// Every list key is coerced to a fresh array of objects: a corrupt or
+	// hand-edited data.json (e.g. "fileColors": {}) must not reach the
+	// .some/.filter/for…of calls in onload, and absent keys must not hand back
+	// DEFAULT_SETTINGS' own array instances for later push() calls to mutate.
+	const arr = (v: unknown): Record<string, unknown>[] =>
+		Array.isArray(v) ? v.filter(isObject).map((e) => ({ ...e })) : [];
+	data['fileColors'] = arr(data['fileColors']);
 	for (const key of [
 		'colorCombos',
 		'regexRules',
@@ -137,10 +147,7 @@ export function migrateSettings(raw: unknown): FileFolderHighlighterSettings {
 		'conditionalRules',
 		'folderHighlightRules',
 	] as const) {
-		const arr = data[key];
-		if (Array.isArray(arr)) {
-			data[key] = arr.map((entry) => migrateThemedColors(entry as Record<string, unknown>));
-		}
+		data[key] = arr(data[key]).map(migrateThemedColors);
 	}
 
 	const legacyHierarchyFont = data['hierarchyFontColor'];
@@ -161,6 +168,48 @@ export function migrateSettings(raw: unknown): FileFolderHighlighterSettings {
 	}
 
 	return Object.assign({}, DEFAULT_SETTINGS, data);
+}
+
+/**
+ * Rewrites `path` on every entry at or under `oldPath` after a vault rename.
+ * Folder renames must also move descendants: Obsidian does not guarantee
+ * per-child rename events. Mutates in place; returns whether anything changed.
+ */
+export function rewritePathsOnRename(
+	entries: { path: string }[],
+	oldPath: string,
+	newPath: string,
+): boolean {
+	const prefix = oldPath + '/';
+	let changed = false;
+	for (const entry of entries) {
+		if (entry.path === oldPath) {
+			entry.path = newPath;
+			changed = true;
+		} else if (entry.path.startsWith(prefix)) {
+			entry.path = newPath + '/' + entry.path.slice(prefix.length);
+			changed = true;
+		}
+	}
+	return changed;
+}
+
+/** Drops every entry at or under a deleted path; returns a new array. */
+export function removePathsOnDelete<T extends { path: string }>(entries: T[], path: string): T[] {
+	const prefix = path + '/';
+	return entries.filter((e) => e.path !== path && !e.path.startsWith(prefix));
+}
+
+/**
+ * Removes the entry with `id` in place. Looking up by id (not a render-time
+ * index) means a double-clicked delete can't remove the neighbouring entry;
+ * returns false when the entry is already gone.
+ */
+export function removeById<T extends { id: string }>(entries: T[], id: string): boolean {
+	const idx = entries.findIndex((e) => e.id === id);
+	if (idx < 0) return false;
+	entries.splice(idx, 1);
+	return true;
 }
 
 // Drops a trailing file extension from a vault path, leaving the directories
